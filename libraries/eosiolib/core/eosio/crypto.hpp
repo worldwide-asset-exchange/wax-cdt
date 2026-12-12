@@ -4,11 +4,13 @@
  */
 #pragma once
 
+#include "check.hpp"
 #include "fixed_bytes.hpp"
 #include "varint.hpp"
 #include "serialize.hpp"
 
 #include <array>
+#include <vector>
 
 namespace eosio {
 
@@ -86,16 +88,52 @@ namespace eosio {
    };
 
    /**
-    *  EOSIO Public Key
+    *  SLH-DSA-SHA2-128s public key, the 16-byte PK.seed followed by the 16-byte PK.root (FIPS 205)
     *
-    *  A public key is a variant of
-    *   0 : a ECC K1 public key
-    *   1 : a ECC R1 public key
-    *   2 : a WebAuthN public key (requires the host chain to activate the WEBAUTHN_KEY consensus upgrade)
+    *  The element type is unsigned so that keys of this type compare as unsigned bytes, matching
+    *  the order of the host chain.
     *
     *  @ingroup public_key
     */
-   using public_key = std::variant<ecc_public_key, ecc_public_key, webauthn_public_key>;
+   using slh_dsa_public_key = std::array<uint8_t, 32>;
+
+   /**
+    *  ML-DSA-65 key commitment, the 32-byte SHA-256 digest of the 1952-byte ML-DSA-65 public key
+    *
+    *  The full public key travels inside each eosio::ml_dsa_signature. The element type is
+    *  unsigned so that commitments compare as unsigned bytes, matching the order of the host chain.
+    *
+    *  @ingroup public_key
+    */
+   using ml_dsa_key_commitment = std::array<uint8_t, 32>;
+
+   /**
+    *  EOSIO Public Key
+    *
+    *  A public key is a variant of
+    *   0 : an ECC K1 public key
+    *   1 : an ECC R1 public key
+    *   2 : a WebAuthn public key (requires the host chain to activate the WEBAUTHN_KEY consensus upgrade)
+    *   3 : an SLH-DSA-SHA2-128s public key (requires the host chain to activate the SLH_DSA_KEY consensus upgrade)
+    *   4 : an ML-DSA-65 key commitment (requires the host chain to activate the ML_DSA_KEY consensus upgrade)
+    *
+    *  The serialized form is the index as an unsigned_int, then the payload of the alternative.
+    *  Indexes 3 and 4 have a fixed payload of 32 bytes without a length prefix.
+    *
+    *  Indexes 0 and 1 hold the same type, as do indexes 3 and 4. Construct, access and distinguish
+    *  these alternatives by index, with std::in_place_index<3>, std::get<3> and index().
+    *
+    *  This library encodes and decodes every index regardless of activation. The features
+    *  activated on the host chain decide where it accepts a key of a given index, such as in a
+    *  permission.
+    *
+    *  @ingroup public_key
+    */
+   using public_key = std::variant<ecc_public_key, ecc_public_key, webauthn_public_key,
+                                   slh_dsa_public_key, ml_dsa_key_commitment>;
+
+   static_assert( sizeof(public_key) == sizeof(std::variant<ecc_public_key, ecc_public_key, webauthn_public_key>),
+                  "the post-quantum alternatives must not enlarge eosio::public_key" );
 
 
    /// @cond IMPLEMENTATIONS
@@ -184,16 +222,106 @@ namespace eosio {
    };
 
    /**
-    *  EOSIO Signature
+    *  Signature payload of a fixed number of bytes, stored on the heap
     *
-    *  A signature is a variant of
-    *   0 : a ECC K1 signature
-    *   1 : a ECC R1 signatre
-    *   2 : a WebAuthN signature (requires the host chain to activate the WEBAUTHN_KEY consensus upgrade)
+    *  A post-quantum signature takes several kilobytes. Storing its bytes on the heap keeps
+    *  eosio::signature as small as it was with the released alternatives, which matters on the
+    *  small stack of a contract.
+    *
+    *  A default-constructed payload holds Size zero bytes. Copies hold their own bytes. The size of
+    *  a moved-from payload is unspecified, and serializing it fails a check unless it holds Size
+    *  bytes. Assign or deserialize it before reuse.
+    *
+    *  @ingroup signature
+    *  @tparam Size - Length of the payload in bytes
+    */
+   template<std::size_t Size>
+   class heap_signature_data {
+   public:
+      /**
+       * Construct a payload of Size bytes, all zero
+       */
+      heap_signature_data() : _bytes(Size) {}
+
+      uint8_t*       data()       { return _bytes.data(); }
+      const uint8_t* data()const  { return _bytes.data(); }
+      std::size_t    size()const  { return _bytes.size(); }
+
+      /// @cond OPERATORS
+
+      friend bool operator == ( const heap_signature_data& a, const heap_signature_data& b ) {
+         return a._bytes == b._bytes;
+      }
+      friend bool operator != ( const heap_signature_data& a, const heap_signature_data& b ) {
+         return a._bytes != b._bytes;
+      }
+
+      /// @endcond
+
+      /**
+       * Serialize exactly Size payload bytes into a stream, without a length prefix
+       */
+      template<typename DataStream>
+      friend DataStream& operator << ( DataStream& ds, const heap_signature_data& sig ) {
+         eosio::check( sig._bytes.size() == Size, "signature payload has been moved from" );
+         ds.write( reinterpret_cast<const char*>(sig._bytes.data()), Size );
+         return ds;
+      }
+
+      /**
+       * Deserialize exactly Size payload bytes from a stream, without a length prefix
+       */
+      template<typename DataStream>
+      friend DataStream& operator >> ( DataStream& ds, heap_signature_data& sig ) {
+         sig._bytes.resize(Size);
+         ds.read( sig._bytes.data(), Size );
+         return ds;
+      }
+
+   private:
+      std::vector<uint8_t> _bytes;
+   };
+
+   /**
+    *  SLH-DSA-SHA2-128s signature payload of 7888 bytes, the 32-byte public key followed by the
+    *  7856-byte FIPS 205 signature
     *
     *  @ingroup signature
     */
-   using signature = std::variant<ecc_signature, ecc_signature, webauthn_signature>;
+   using slh_dsa_signature = heap_signature_data<32 + 7856>;
+
+   /**
+    *  ML-DSA-65 signature payload of 5261 bytes, the 1952-byte public key followed by the
+    *  3309-byte FIPS 204 signature
+    *
+    *  @ingroup signature
+    */
+   using ml_dsa_signature = heap_signature_data<1952 + 3309>;
+
+   /**
+    *  EOSIO Signature
+    *
+    *  A signature is a variant of
+    *   0 : an ECC K1 signature
+    *   1 : an ECC R1 signature
+    *   2 : a WebAuthn signature (requires the host chain to activate the WEBAUTHN_KEY consensus upgrade)
+    *   3 : an SLH-DSA-SHA2-128s signature (requires the host chain to activate the SLH_DSA_KEY consensus upgrade)
+    *   4 : an ML-DSA-65 signature (requires the host chain to activate the ML_DSA_KEY consensus upgrade)
+    *
+    *  The serialized form is the index as an unsigned_int, then the payload of the alternative.
+    *  Indexes 3 and 4 have a fixed payload of 7888 and 5261 bytes respectively, without a length
+    *  prefix. Each carries its public key because these schemes have no key recovery.
+    *
+    *  The host chain verifies signatures of index 3 or 4 once it has activated the feature named
+    *  above.
+    *
+    *  @ingroup signature
+    */
+   using signature = std::variant<ecc_signature, ecc_signature, webauthn_signature,
+                                  slh_dsa_signature, ml_dsa_signature>;
+
+   static_assert( sizeof(signature) == sizeof(std::variant<ecc_signature, ecc_signature, webauthn_signature>),
+                  "the post-quantum alternatives must not enlarge eosio::signature, keep their payloads on the heap" );
 
    /// @cond IMPLEMENTATIONS
 
